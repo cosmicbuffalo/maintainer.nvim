@@ -4,23 +4,29 @@ local M = {}
 ---@field github_username string GitHub username to detect maintained plugins
 ---@field dev_dir string Directory where local dev copies of plugins are stored
 ---@field additional_plugins? string[] Additional plugin names to track (not auto-detected)
----@field state_file? string Path to state file for persistence
----@field keymap? MaintainerKeymaps
+---@field backend_path? string Directory where backend state files are stored (git repo)
+---@field sync_backend? boolean Whether to push/pull backend state to/from a remote
+---@field activity_limit? number|false Max activities stored per plugin (default 100, 0 = unlimited, false = disable tracking)
+---@field timezone_offset? number|nil Offset from UTC in hours (e.g., -5 for EST, 9 for JST). Nil = use system local time.
+---@field keymap? MaintainerKeymaps|false Set to false to disable all default keymaps
 
 ---@class MaintainerKeymaps
----@field open? string Keymap to open the maintainer TUI
----@field close? string Keymap to close the TUI (within the buffer)
----@field refresh? string Keymap to refresh plugin data
----@field toggle_dev? string Keymap to toggle dev mode for a plugin
----@field enter? string Keymap to expand/enter plugin details
----@field back? string Keymap to go back to list view
+---@field open? string|false Keymap to open the maintainer TUI (false = disable)
+---@field close? string|false Keymap to close the TUI (within the buffer)
+---@field refresh? string|false Keymap to refresh plugin data
+---@field toggle_dev? string|false Keymap to toggle dev mode for a plugin
+---@field enter? string|false Keymap to expand/enter plugin details
+---@field back? string|false Keymap to go back to list view
 
 ---@type MaintainerConfig
 local defaults = {
   github_username = "",
   dev_dir = vim.fn.expand("~"),
   additional_plugins = {},
-  state_file = vim.fn.stdpath("data") .. "/maintainer_state.json",
+  backend_path = vim.fn.stdpath("state") .. "/maintainer",
+  sync_backend = false,
+  activity_limit = 100,
+  timezone_offset = nil,
   keymap = {
     open = "<leader>M",
     close = "q",
@@ -61,13 +67,14 @@ function M.setup(opts)
     return nil, err
   end
 
-  -- Expand dev_dir path
+  -- Expand paths
   config.dev_dir = vim.fn.expand(config.dev_dir)
+  config.backend_path = vim.fn.expand(config.backend_path)
 
   current_config = config
 
-  -- Setup global keymap if configured
-  if config.keymap.open then
+  -- Setup global keymap if configured (keymap = false or keymap.open = false disables)
+  if config.keymap and config.keymap.open then
     vim.keymap.set("n", config.keymap.open, function()
       require("maintainer").open()
     end, { noremap = true, silent = true, desc = "Open Maintainer" })

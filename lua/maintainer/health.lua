@@ -112,6 +112,38 @@ function M.check()
     health.error("Failed to load maintainer.config module")
   end
 
+  -- Check backend
+  local backend_ok, Backend = pcall(require, "maintainer.backend")
+  if backend_ok then
+    local backend_path = Backend.get_path()
+    if backend_path and backend_path ~= "" then
+      if vim.fn.isdirectory(backend_path) == 1 then
+        health.ok("Backend directory exists: " .. backend_path)
+        if Backend.is_repo() then
+          health.ok("Backend directory is a git repo")
+          if config and config.sync_backend then
+            if Backend.has_remote() then
+              health.ok("Backend repo has a remote configured (sync enabled)")
+            else
+              health.warn("sync_backend is enabled but no remote configured", {
+                "Add a git remote to " .. backend_path,
+                "Run: cd " .. backend_path .. " && git remote add origin <url>",
+              })
+            end
+          end
+        else
+          health.warn("Backend directory is not a git repo", {
+            "Run require('maintainer').setup() to initialize it",
+          })
+        end
+      else
+        health.info("Backend directory does not exist yet: " .. backend_path, {
+          "It will be created on first use",
+        })
+      end
+    end
+  end
+
   -- Check maintained plugins
   local plugins_ok, Plugins = pcall(require, "maintainer.plugins")
   if plugins_ok then

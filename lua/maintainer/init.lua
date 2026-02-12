@@ -1,6 +1,7 @@
 local M = {}
 
 local Config = require("maintainer.config")
+local Backend = require("maintainer.backend")
 local State = require("maintainer.state")
 
 ---Setup the maintainer.nvim plugin
@@ -12,8 +13,18 @@ function M.setup(opts)
     return
   end
 
+  -- Initialize backend for state persistence
+  local config = Config.get()
+  Backend.setup(config.backend_path, config.sync_backend)
+
   -- Load persisted state (dev mode toggles, etc.)
   State.load()
+
+  -- Setup automatic activity tracking (unless disabled)
+  if config.activity_limit ~= false then
+    local Activity = require("maintainer.activity")
+    Activity.setup()
+  end
 
   -- Apply dev mode overrides to lazy.nvim before plugins load
   -- This needs to happen early, ideally before lazy setup
@@ -23,7 +34,45 @@ function M.setup(opts)
   M.setup_commands()
 end
 
----Apply dev mode overrides to lazy.nvim plugin paths
+---Check if a plugin should use its dev directory.
+---Can be called before setup() — reads dev_mode state file directly.
+---Intended for use in lazy.nvim plugin specs:
+---   dir = require("maintainer").dev_dir("my-plugin.nvim") or nil,
+---@param plugin_name string
+---@return string|nil dev_path The dev directory path if dev mode is enabled, nil otherwise
+function M.dev_dir(plugin_name)
+  -- Load dev mode state directly from file (no full setup needed)
+  local dev_mode_file = State.get_dev_mode_file and State.get_dev_mode_file()
+    or (vim.fn.stdpath("data") .. "/maintainer_dev_mode.json")
+  local file = io.open(dev_mode_file, "r")
+  if not file then
+    return nil
+  end
+  local content = file:read("*a")
+  file:close()
+
+  local ok, dev_mode = pcall(vim.json.decode, content)
+  if not ok or not dev_mode or not dev_mode[plugin_name] then
+    return nil
+  end
+
+  -- Try to find the dev_dir from config, or fall back to the default (~)
+  local config = Config.get()
+  local dev_dir = (config and config.dev_dir) or vim.fn.expand("~")
+
+  local dev_path = dev_dir .. "/" .. plugin_name
+  if vim.fn.isdirectory(dev_path) == 1 then
+    return dev_path
+  end
+
+  return nil
+end
+
+---Apply dev mode overrides to lazy.nvim plugin paths.
+---Note: This only works if called after lazy.nvim has loaded its config
+---but before plugins are actually loaded. For most reliable dev mode,
+---use the `dir` field in your lazy.nvim plugin spec:
+---   { "user/plugin.nvim", dir = require("maintainer").dev_dir("plugin.nvim") }
 function M.apply_dev_overrides()
   local config = Config.get()
   if not config then

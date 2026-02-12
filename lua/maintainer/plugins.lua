@@ -90,24 +90,6 @@ local function get_git_info(dir)
   return info
 end
 
----Check if gh CLI is available and authenticated
----@return boolean available
----@return string method "gh" | "git" | "none"
-local function get_fetch_method()
-  -- Check gh CLI first
-  if vim.fn.executable("gh") == 1 then
-    vim.fn.system("gh auth status 2>&1")
-    if vim.v.shell_error == 0 then
-      return true, "gh"
-    end
-  end
-  -- Fall back to git
-  if vim.fn.executable("git") == 1 then
-    return true, "git"
-  end
-  return false, "none"
-end
-
 ---Get remote version info for a directory (async)
 ---@param dir string
 ---@param callback fun(info: table|nil)
@@ -306,32 +288,6 @@ local function get_remote_info_async(dir, callback)
   end)
 end
 
----Exposed for health check
-M.get_fetch_method = get_fetch_method
-
----Check if a file exists in a directory
----@param dir string
----@param filename string
----@return boolean
-local function file_exists_in_dir(dir, filename)
-  -- Check common variations
-  local variations = { filename, filename:upper(), filename:lower() }
-  if filename == "README" then
-    variations = { "README.md", "README.MD", "readme.md", "README", "README.txt" }
-  elseif filename == "CHANGELOG" then
-    variations = { "CHANGELOG.md", "CHANGELOG.MD", "changelog.md", "CHANGELOG", "CHANGELOG.txt", "HISTORY.md" }
-  elseif filename == "LICENSE" then
-    variations = { "LICENSE", "LICENSE.md", "LICENSE.txt", "license", "license.md", "license.txt", "COPYING" }
-  end
-
-  for _, name in ipairs(variations) do
-    if vim.fn.filereadable(dir .. "/" .. name) == 1 then
-      return true
-    end
-  end
-  return false
-end
-
 ---Find a doc file in a directory, return the actual filename if found
 ---@param dir string
 ---@param doc_type "readme"|"changelog"|"license"
@@ -366,7 +322,9 @@ local function check_doc_files(dir)
     return false, false, false
   end
 
-  return file_exists_in_dir(dir, "README"), file_exists_in_dir(dir, "CHANGELOG"), file_exists_in_dir(dir, "LICENSE")
+  return find_doc_file(dir, "readme") ~= nil,
+    find_doc_file(dir, "changelog") ~= nil,
+    find_doc_file(dir, "license") ~= nil
 end
 
 ---Fetch GitHub repo info (description, etc.) using gh CLI
@@ -492,6 +450,7 @@ end
 ---Exposed for UI
 M.find_doc_file = find_doc_file
 M.check_doc_files = check_doc_files
+M.parse_github_url = parse_github_url
 
 ---Check if a plugin is maintained by the configured user
 ---@param url string
@@ -652,6 +611,7 @@ end
 ---@param opts? { fetch_remote?: boolean }
 function M.refresh(opts)
   opts = vim.tbl_extend("keep", opts or {}, { fetch_remote = true })
+  local previous_plugins = maintained_plugins
 
   maintained_plugins = scan_lazy_plugins()
 
@@ -660,6 +620,27 @@ function M.refresh(opts)
   for name, plugin in pairs(dev_only) do
     if not maintained_plugins[name] then
       maintained_plugins[name] = plugin
+    end
+  end
+
+  -- When doing a local-only refresh, keep previously fetched remote metadata
+  -- so version/status columns don't regress to placeholders.
+  if not opts.fetch_remote then
+    for name, plugin in pairs(maintained_plugins) do
+      local prev = previous_plugins[name]
+      if prev then
+        plugin.latest_version = prev.latest_version
+        plugin.remote_commit = prev.remote_commit
+        plugin.remote_date = prev.remote_date
+        plugin.remote_fetched = prev.remote_fetched
+        plugin.lazy_behind = prev.lazy_behind
+        plugin.dev_behind = prev.dev_behind
+        plugin.dev_ahead = prev.dev_ahead
+        plugin.description = prev.description
+        plugin.has_readme = prev.has_readme
+        plugin.has_changelog = prev.has_changelog
+        plugin.has_license = prev.has_license
+      end
     end
   end
 
@@ -686,10 +667,35 @@ function M.fetch_remote()
   fetch_in_progress = true
   local pending = 0
 
+  -- Render immediately so UI can switch to loading indicators.
+  do
+    local ui = require("maintainer.ui")
+    if ui.is_open() then
+      ui.render()
+    end
+  end
+
+  -- Safety timeout: reset fetch_in_progress after 60s in case callbacks are lost
+  local safety_timer = vim.uv.new_timer()
+  safety_timer:start(60000, 0, vim.schedule_wrap(function()
+    safety_timer:close()
+    if fetch_in_progress then
+      fetch_in_progress = false
+      local ui = require("maintainer.ui")
+      if ui.is_open() then
+        ui.render()
+      end
+    end
+  end))
+
   local function on_complete()
     pending = pending - 1
     if pending == 0 then
       fetch_in_progress = false
+      if not safety_timer:is_closing() then
+        safety_timer:stop()
+        safety_timer:close()
+      end
       local ui = require("maintainer.ui")
       if ui.is_open() then
         ui.render()
@@ -716,49 +722,52 @@ function M.fetch_remote()
       end)
     end
 
-    -- Fetch for lazy dir (lazy can only be behind, never ahead)
-    if plugin.lazy_dir and plugin.lazy_installed then
+    -- Fetch remote info: prefer dev dir (has ahead/behind), fall back to lazy dir.
+    -- Only fetch from one to avoid redundant git fetches to the same remote.
+    local fetch_dir = nil
+    local is_dev_fetch = false
+    if plugin.dev_dir and plugin.dev_exists then
+      fetch_dir = plugin.dev_dir
+      is_dev_fetch = true
+    elseif plugin.lazy_dir and plugin.lazy_installed then
+      fetch_dir = plugin.lazy_dir
+    end
+
+    if fetch_dir then
       pending = pending + 1
-      get_remote_info_async(plugin.lazy_dir, function(info)
+      get_remote_info_async(fetch_dir, function(info)
         if info then
-          plugin.lazy_behind = info.behind or 0
           plugin.remote_commit = info.remote_commit
           plugin.remote_date = info.remote_date
           if info.latest_tag then
             plugin.latest_version = info.latest_tag
           end
           plugin.remote_fetched = true
-        end
-        on_complete()
-      end)
-    end
 
-    -- Fetch for dev dir (dev can be ahead or behind)
-    if plugin.dev_dir and plugin.dev_exists then
-      pending = pending + 1
-      get_remote_info_async(plugin.dev_dir, function(info)
-        if info then
-          plugin.dev_ahead = info.ahead or 0
-          plugin.dev_behind = info.behind or 0
-          if not plugin.remote_commit then
-            plugin.remote_commit = info.remote_commit
-          end
-          if not plugin.remote_date then
-            plugin.remote_date = info.remote_date
-          end
-          if info.latest_tag and not plugin.latest_version then
-            plugin.latest_version = info.latest_tag
-          end
-          plugin.remote_fetched = true
+          if is_dev_fetch then
+            plugin.dev_ahead = info.ahead or 0
+            plugin.dev_behind = info.behind or 0
 
-          -- Fallback: if git comparison returned 0/0 but versions differ, use version string comparison
-          if plugin.dev_ahead == 0 and plugin.dev_behind == 0 then
-            local dev_ver = plugin.dev_version
-            local remote_ver = plugin.latest_version or info.latest_tag
-            if dev_ver and remote_ver and dev_ver ~= remote_ver then
-              -- Versions differ but git said synced - mark as behind (safer assumption)
-              plugin.dev_behind = 1
+            -- Also compute lazy_behind from version comparison if lazy is installed
+            if plugin.lazy_installed and plugin.lazy_version and info.latest_tag then
+              if plugin.lazy_version ~= info.latest_tag then
+                plugin.lazy_behind = 1 -- At least 1 behind; exact count needs lazy dir fetch
+              else
+                plugin.lazy_behind = 0
+              end
             end
+
+            -- Fallback: if git comparison returned 0/0 but versions differ
+            if plugin.dev_ahead == 0 and plugin.dev_behind == 0 then
+              local dev_ver = plugin.dev_version
+              local remote_ver = plugin.latest_version or info.latest_tag
+              if dev_ver and remote_ver and dev_ver ~= remote_ver then
+                plugin.dev_behind = 1
+              end
+            end
+          else
+            -- Lazy-only fetch
+            plugin.lazy_behind = info.behind or 0
           end
         end
         on_complete()
@@ -768,6 +777,10 @@ function M.fetch_remote()
 
   if pending == 0 then
     fetch_in_progress = false
+    if not safety_timer:is_closing() then
+      safety_timer:stop()
+      safety_timer:close()
+    end
   end
 end
 
@@ -832,6 +845,15 @@ end
 function M.get_maintained()
   if not plugins_loaded then
     M.refresh()
+  end
+  return maintained_plugins
+end
+
+---Get maintained plugins only if already loaded (no scan triggered)
+---@return table<string, MaintainerPlugin>|nil
+function M.get_maintained_if_loaded()
+  if not plugins_loaded then
+    return nil
   end
   return maintained_plugins
 end

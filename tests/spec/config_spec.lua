@@ -43,6 +43,35 @@ describe("maintainer.config", function()
       assert.is_nil(err)
       assert.not_matches("~", config.dev_dir)
     end)
+
+    it("should have default backend_path", function()
+      local config, err = Config.setup({
+        github_username = "testuser",
+        dev_dir = "/tmp/dev",
+      })
+      assert.is_nil(err)
+      assert.is_not_nil(config.backend_path)
+      assert.is_truthy(config.backend_path:match("maintainer"))
+    end)
+
+    it("should default sync_backend to false", function()
+      local config, err = Config.setup({
+        github_username = "testuser",
+        dev_dir = "/tmp/dev",
+      })
+      assert.is_nil(err)
+      assert.is_false(config.sync_backend)
+    end)
+
+    it("should expand backend_path", function()
+      local config, err = Config.setup({
+        github_username = "testuser",
+        dev_dir = "/tmp/dev",
+        backend_path = "~/maintainer_state",
+      })
+      assert.is_nil(err)
+      assert.not_matches("~", config.backend_path)
+    end)
   end)
 
   describe("get", function()

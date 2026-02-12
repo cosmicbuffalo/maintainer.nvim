@@ -26,7 +26,7 @@ describe("maintainer.init", function()
       M.setup({
         github_username = "testuser",
         dev_dir = "/tmp/dev",
-        state_file = "/tmp/maintainer_init_test_state.json",
+        backend_path = "/tmp/maintainer_init_test_backend",
       })
       local Config = require("maintainer.config")
       assert.is_not_nil(Config.get())
@@ -38,7 +38,7 @@ describe("maintainer.init", function()
       M.setup({
         github_username = "testuser",
         dev_dir = "/tmp/dev",
-        state_file = "/tmp/maintainer_init_test_state.json",
+        backend_path = "/tmp/maintainer_init_test_backend",
       })
       -- Verify command exists by checking it doesn't error
       local commands = vim.api.nvim_get_commands({})
@@ -52,7 +52,7 @@ describe("maintainer.init", function()
       M.setup({
         github_username = "cosmicbuffalo",
         dev_dir = "/tmp/test-dev-plugins",
-        state_file = "/tmp/maintainer_init_test_state.json",
+        backend_path = "/tmp/maintainer_init_test_backend",
       })
 
       -- Force plugins to load
@@ -74,7 +74,7 @@ describe("maintainer.init", function()
       M.setup({
         github_username = "cosmicbuffalo",
         dev_dir = "/tmp/test-dev-plugins",
-        state_file = "/tmp/maintainer_init_test_state.json",
+        backend_path = "/tmp/maintainer_init_test_backend",
       })
 
       -- Force plugins to load
@@ -94,7 +94,7 @@ describe("maintainer.init", function()
       M.setup({
         github_username = "cosmicbuffalo",
         dev_dir = "/tmp/test-dev-plugins",
-        state_file = "/tmp/maintainer_init_test_state.json",
+        backend_path = "/tmp/maintainer_init_test_backend",
       })
 
       assert.has_no.errors(function()

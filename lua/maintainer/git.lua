@@ -26,18 +26,16 @@ end
 ---@return string[]|nil result
 ---@return string|nil error
 function M.run(dir, args)
-  local cmd_parts = { "git", "-C", vim.fn.shellescape(dir) }
-  for _, arg in ipairs(args) do
-    table.insert(cmd_parts, vim.fn.shellescape(arg))
-  end
-  local cmd = table.concat(cmd_parts, " ") .. " 2>/dev/null"
-  local result = vim.fn.systemlist(cmd)
+  local cmd = { "git", "-C", dir }
+  vim.list_extend(cmd, args)
 
-  if vim.v.shell_error ~= 0 then
-    return nil, "git command failed"
+  local obj = vim.system(cmd, { text = true }):wait()
+  if obj.code ~= 0 then
+    return nil, obj.stderr or "git command failed"
   end
 
-  return result, nil
+  local lines = vim.split(obj.stdout or "", "\n", { trimempty = true })
+  return lines, nil
 end
 
 ---Get current branch
@@ -137,6 +135,73 @@ function M.check_remote_status(dir, callback)
       callback(behind > 0, ahead, behind)
     end)
   end)
+end
+
+---Check if the repo has a remote configured
+---@param dir string
+---@return boolean
+function M.has_remote(dir)
+  local result = M.run(dir, { "remote" })
+  return result ~= nil and #result > 0
+end
+
+---Stage all changes and commit
+---@param dir string
+---@param message string
+---@return boolean success
+---@return string|nil error
+function M.add_and_commit(dir, message)
+  local _, add_err = M.run(dir, { "add", "-A" })
+  if add_err then
+    return false, add_err
+  end
+
+  -- Check if there's anything to commit
+  local status = M.run(dir, { "status", "--porcelain" })
+  if not status or #status == 0 then
+    return true, nil -- Nothing to commit, that's fine
+  end
+
+  local _, commit_err = M.run(dir, { "commit", "-m", message })
+  if commit_err then
+    return false, commit_err
+  end
+
+  return true, nil
+end
+
+---Push to remote asynchronously
+---@param dir string
+---@param callback? fun(err: string|nil)
+function M.push_async(dir, callback)
+  M.run_async(dir, { "push" }, function(err)
+    if callback then
+      callback(err)
+    end
+  end)
+end
+
+---Pull from remote asynchronously
+---@param dir string
+---@param callback? fun(err: string|nil)
+function M.pull_async(dir, callback)
+  M.run_async(dir, { "pull", "--rebase" }, function(err)
+    if callback then
+      callback(err)
+    end
+  end)
+end
+
+---Initialize a git repo in the given directory
+---@param dir string
+---@return boolean success
+---@return string|nil error
+function M.init(dir)
+  local _, err = M.run(dir, { "init" })
+  if err then
+    return false, err
+  end
+  return true, nil
 end
 
 ---Get uncommitted changes count

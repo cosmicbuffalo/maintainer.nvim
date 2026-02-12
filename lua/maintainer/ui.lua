@@ -3,6 +3,7 @@ local M = {}
 local Config = require("maintainer.config")
 local State = require("maintainer.state")
 local Plugins = require("maintainer.plugins")
+local Backend = require("maintainer.backend")
 
 ---@class MaintainerUIState
 ---@field buf number|nil Buffer handle
@@ -26,9 +27,22 @@ local ui_state = {
   doc_header_win = nil, -- Header window for doc viewer
   header_buf = nil, -- Buffer for main header
   header_win = nil, -- Window for main header
-  sort_by = "name", -- "name", "updated", "todos"
+  sort_by = "name", -- see SORT_COLUMNS
   sort_ascending = false, -- false = descending (default: A-Z for name, newest first for updated)
+  todo_lines = {}, -- Line number to todo ID mapping (detail view)
+  fetch_spinner_timer = nil, -- Timer for animated fetch spinner
+  fetch_spinner_frame = 1, -- Current frame index for fetch spinner
 }
+
+-- Sort column cycle order (s key cycles through these)
+local SORT_COLUMNS = { "name", "todos", "updated", "activity" }
+local FETCH_SPINNER_FRAMES = { "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" }
+local FETCH_SPINNER_INTERVAL_MS = 100
+
+---@return string
+local function current_fetch_spinner()
+  return FETCH_SPINNER_FRAMES[ui_state.fetch_spinner_frame] or FETCH_SPINNER_FRAMES[1]
+end
 
 -- Column width settings for the main table
 local COLUMNS = {
@@ -38,7 +52,8 @@ local COLUMNS = {
   lazy = 13,
   dev = 13,
   todos = 8,
-  updated = 13,
+  updated = 15,
+  activity = 15,
   version_max_len = 8, -- Max length for version string before truncation
 }
 
@@ -59,7 +74,7 @@ local function render_button_row(buf, line_num, buttons, ns, dimmed)
   local parts = {}
   for _, button in ipairs(buttons) do
     local label, key = button[1], button[2]
-    table.insert(parts, string.format(" %s (%s)", label, key))
+    table.insert(parts, string.format(" %s (%s) ", label, key))
   end
   local button_line = " " .. table.concat(parts, " ")
 
@@ -73,7 +88,7 @@ local function render_button_row(buf, line_num, buttons, ns, dimmed)
   for _, button in ipairs(buttons) do
     local label, key = button[1], button[2]
     -- Format is " Label (k)" - calculate positions
-    local button_text = string.format(" %s (%s)", label, key)
+    local button_text = string.format(" %s (%s) ", label, key)
     local button_len = #button_text
     local key_start = col + #label + 2 -- Position of "("
     local key_end = key_start + #key + 2 -- Position after ")"
@@ -108,10 +123,49 @@ end
 
 local ns_id = vim.api.nvim_create_namespace("maintainer")
 
+-- Define strikethrough highlight group for completed todos
+-- Note: strikethrough requires terminal support (most modern terminals like kitty,
+-- WezTerm, Alacritty, iTerm2 support it; some older terminals may not)
+vim.api.nvim_set_hl(0, "MaintainerStrikethrough", { strikethrough = true })
+
 ---Check if UI is open
 ---@return boolean
 function M.is_open()
   return ui_state.win ~= nil and vim.api.nvim_win_is_valid(ui_state.win)
+end
+
+---Stop the fetch spinner timer if running
+local function stop_fetch_spinner()
+  if ui_state.fetch_spinner_timer then
+    ui_state.fetch_spinner_timer:stop()
+    ui_state.fetch_spinner_timer:close()
+    ui_state.fetch_spinner_timer = nil
+  end
+  ui_state.fetch_spinner_frame = 1
+end
+
+---Start the fetch spinner timer if not already running
+local function start_fetch_spinner()
+  if ui_state.fetch_spinner_timer then
+    return
+  end
+
+  ui_state.fetch_spinner_frame = 1
+  ui_state.fetch_spinner_timer = vim.uv.new_timer()
+  ui_state.fetch_spinner_timer:start(FETCH_SPINNER_INTERVAL_MS, FETCH_SPINNER_INTERVAL_MS, vim.schedule_wrap(function()
+    if not M.is_open() then
+      stop_fetch_spinner()
+      return
+    end
+
+    if not Plugins.is_fetching() then
+      stop_fetch_spinner()
+      return
+    end
+
+    ui_state.fetch_spinner_frame = (ui_state.fetch_spinner_frame % #FETCH_SPINNER_FRAMES) + 1
+    M.render()
+  end))
 end
 
 ---Create the floating window with header
@@ -165,11 +219,15 @@ end
 ---@param buf number
 local function setup_keymaps(buf)
   local config = Config.get()
-  local keymaps = config and config.keymap or {}
+  local keymaps = config and config.keymap
+  if keymaps == false then
+    return
+  end
+  keymaps = keymaps or {}
 
   local function map(key, fn, desc)
-    if key then
-      vim.keymap.set("n", key, fn, { buffer = buf, noremap = true, silent = true, desc = desc })
+    if key and key ~= false then
+      vim.keymap.set("n", key, fn, { buffer = buf, noremap = true, silent = true, nowait = true, desc = desc })
     end
   end
 
@@ -190,21 +248,34 @@ local function setup_keymaps(buf)
   end, "Toggle dev mode")
 
   map(keymaps.enter, function()
-    local plugin_name = ui_state.plugin_lines[vim.fn.line(".")]
-    if plugin_name then
-      ui_state.selected_plugin = plugin_name
-      ui_state.view = "detail"
-      M.render()
+    if ui_state.view == "list" then
+      local plugin_name = ui_state.plugin_lines[vim.fn.line(".")]
+      if plugin_name then
+        ui_state.selected_plugin = plugin_name
+        ui_state.view = "detail"
+        M.render()
+      end
+    elseif ui_state.view == "detail" and ui_state.selected_plugin then
+      -- Check if cursor is on a todo line
+      local todo_id = ui_state.todo_lines and ui_state.todo_lines[vim.fn.line(".")]
+      if todo_id then
+        State.toggle_todo(ui_state.selected_plugin, todo_id)
+        M.render()
+      end
     end
-  end, "View plugin details")
+  end, "View plugin details / Toggle todo")
 
-  map(keymaps.back, function()
+  local function go_back()
     if ui_state.view == "detail" then
       ui_state.view = "list"
       ui_state.selected_plugin = nil
       M.render()
     end
-  end, "Back to list")
+  end
+
+  map(keymaps.back, go_back, "Back to list")
+  map("-", go_back, "Back to list")
+  map("<Esc>", go_back, "Back to list")
 
   -- Additional keymaps for todos in detail view
   map("a", function()
@@ -439,56 +510,36 @@ local function setup_keymaps(buf)
       vim.api.nvim_exec_autocmds("BufWinEnter", { buffer = doc_buf })
 
       -- Set up keymaps for doc viewer
-      local keymap_opts = { buffer = doc_buf, noremap = true, silent = true }
+      local keymap_opts = { buffer = doc_buf, noremap = true, silent = true, nowait = true }
 
-      -- Helper to close all maintainer windows
-      local function close_all_maintainer_windows()
-        -- Close the header window
+      -- Shared cleanup: close doc viewer windows and buffer
+      local function cleanup_doc_viewer()
         if ui_state.doc_header_win and vim.api.nvim_win_is_valid(ui_state.doc_header_win) then
           vim.api.nvim_win_close(ui_state.doc_header_win, true)
         end
         ui_state.doc_header_win = nil
 
-        -- Close the doc viewer window
         if ui_state.doc_viewer_win and vim.api.nvim_win_is_valid(ui_state.doc_viewer_win) then
           vim.api.nvim_win_close(ui_state.doc_viewer_win, true)
         end
         ui_state.doc_viewer_win = nil
 
-        -- Delete the doc buffer
         if doc_buf and vim.api.nvim_buf_is_valid(doc_buf) then
           vim.api.nvim_buf_delete(doc_buf, { force = true })
         end
         ui_state.doc_viewer_buf = nil
+      end
 
-        -- Close main maintainer window
+      -- Close everything (doc viewer + main maintainer)
+      local function close_all_maintainer_windows()
+        cleanup_doc_viewer()
         M.close()
       end
 
-      -- Close doc viewer and return to maintainer
+      -- Close doc viewer only, return to maintainer
       local function close_doc_viewer()
-        -- Close the header window
-        if ui_state.doc_header_win and vim.api.nvim_win_is_valid(ui_state.doc_header_win) then
-          vim.api.nvim_win_close(ui_state.doc_header_win, true)
-        end
-        ui_state.doc_header_win = nil
-
-        -- Close the doc viewer window
-        if ui_state.doc_viewer_win and vim.api.nvim_win_is_valid(ui_state.doc_viewer_win) then
-          vim.api.nvim_win_close(ui_state.doc_viewer_win, true)
-        end
-        ui_state.doc_viewer_win = nil
-
-        -- Delete the doc buffer
-        if doc_buf and vim.api.nvim_buf_is_valid(doc_buf) then
-          vim.api.nvim_buf_delete(doc_buf, { force = true })
-        end
-        ui_state.doc_viewer_buf = nil
-
-        -- Restore main header button highlights
+        cleanup_doc_viewer()
         M.render_header(false)
-
-        -- Focus back on the main maintainer window
         if ui_state.win and vim.api.nvim_win_is_valid(ui_state.win) then
           vim.api.nvim_set_current_win(ui_state.win)
         end
@@ -600,14 +651,15 @@ local function setup_keymaps(buf)
   -- Sort cycling (s) - only in list view
   map("s", function()
     if ui_state.view == "list" then
-      -- Cycle through sort modes: name -> updated -> todos -> name
-      if ui_state.sort_by == "name" then
-        ui_state.sort_by = "updated"
-      elseif ui_state.sort_by == "updated" then
-        ui_state.sort_by = "todos"
-      else
-        ui_state.sort_by = "name"
+      -- Cycle through sort columns defined in SORT_COLUMNS
+      local current_idx = 1
+      for i, col in ipairs(SORT_COLUMNS) do
+        if col == ui_state.sort_by then
+          current_idx = i
+          break
+        end
       end
+      ui_state.sort_by = SORT_COLUMNS[current_idx % #SORT_COLUMNS + 1]
       M.render()
     end
   end, "Cycle sort mode")
@@ -638,6 +690,26 @@ local function pad_to_width(str, target_width)
     return str
   end
   return str .. string.rep(" ", target_width - current_width)
+end
+
+---Create a line builder that tracks byte offsets for highlights
+---@return table builder with append(), build(), get_highlights(), pos() methods
+local function new_line_builder()
+  local parts = {}
+  local byte_pos = 0
+  local highlights = {}
+  return {
+    append = function(text, hl_group)
+      table.insert(parts, text)
+      if hl_group then
+        table.insert(highlights, { col_start = byte_pos, col_end = byte_pos + #text, hl_group = hl_group })
+      end
+      byte_pos = byte_pos + #text
+    end,
+    build = function() return table.concat(parts) end,
+    get_highlights = function() return highlights end,
+    pos = function() return byte_pos end,
+  }
 end
 
 ---Format a version with optional ahead/behind indicator
@@ -689,6 +761,93 @@ local function get_todo_counts(plugin_name)
     end
   end
   return total, done
+end
+
+---Get the latest activity timestamp for a plugin
+---@param plugin_name string
+---@return number|nil timestamp Unix timestamp of most recent activity, or nil
+local function get_last_activity_timestamp(plugin_name)
+  local activities = State.get_activities(plugin_name)
+  if #activities == 0 then
+    return nil
+  end
+  -- Activities are appended chronologically, so last entry is most recent
+  return activities[#activities].timestamp
+end
+
+---Format a unix timestamp as a human-readable "X days ago" string
+---@param timestamp number|nil
+---@return string
+local function format_last_activity(timestamp)
+  if not timestamp then
+    return "-"
+  end
+  local diff_seconds = os.time() - timestamp
+  local diff_days = math.floor(diff_seconds / (24 * 60 * 60))
+  if diff_days == 0 then
+    return "Today"
+  elseif diff_days == 1 then
+    return "Yesterday"
+  elseif diff_days >= 200 then
+    local years = diff_days / 365.0
+    return string.format("%.1f years ago", years)
+  else
+    return diff_days .. " days ago"
+  end
+end
+
+---Calculate days ago from a unix timestamp
+---@param timestamp number|nil
+---@return number|nil days
+local function days_ago_from_timestamp(timestamp)
+  if not timestamp then
+    return nil
+  end
+  local diff_seconds = os.time() - timestamp
+  return math.floor(diff_seconds / (24 * 60 * 60))
+end
+
+---Convert YYYY-MM-DD to unix timestamp at local midnight
+---@param date_str string|nil
+---@return number|nil
+local function date_to_timestamp(date_str)
+  if not date_str then
+    return nil
+  end
+  local year, month, day = date_str:match("(%d+)-(%d+)-(%d+)")
+  if not year then
+    return nil
+  end
+  return os.time({ year = tonumber(year), month = tonumber(month), day = tonumber(day), hour = 0, min = 0, sec = 0 })
+end
+
+---Format a unix timestamp as a relative time string (e.g. "5 minutes ago")
+---@param timestamp number Unix timestamp
+---@return string
+local function format_relative_time(timestamp)
+  local diff = os.time() - timestamp
+  if diff < 0 then
+    diff = 0
+  end
+
+  if diff < 60 then
+    return "just now"
+  elseif diff < 3600 then
+    local mins = math.floor(diff / 60)
+    return mins == 1 and "1 minute ago" or mins .. " minutes ago"
+  elseif diff < 86400 then
+    local hours = math.floor(diff / 3600)
+    return hours == 1 and "1 hour ago" or hours .. " hours ago"
+  elseif diff < 2592000 then -- 30 days
+    local days = math.floor(diff / 86400)
+    return days == 1 and "1 day ago" or days .. " days ago"
+  elseif diff < 31536000 then -- 365 days
+    local months = math.floor(diff / 2592000)
+    return months == 1 and "1 month ago" or months .. " months ago"
+  else
+    local years = math.floor(diff / 31536000)
+    return years == 1 and "1 year ago" or years .. " years ago"
+  end
 end
 
 ---Calculate days ago from a date string (YYYY-MM-DD format)
@@ -768,24 +927,46 @@ local function render_list_view()
   local highlights = {}
   local plugins = Plugins.get_maintained()
   local is_fetching = Plugins.is_fetching()
+  local outstanding_todos = {}
+  local last_activity_timestamps = {}
+  local activity_sort_keys = {}
 
   -- Calculate totals for header
   local plugin_count = vim.tbl_count(plugins)
   local total_outstanding = 0
   for name, _ in pairs(plugins) do
     local todo_total, todo_done = get_todo_counts(name)
-    total_outstanding = total_outstanding + (todo_total - todo_done)
+    local outstanding = todo_total - todo_done
+    outstanding_todos[name] = outstanding
+    total_outstanding = total_outstanding + outstanding
+
+    local activity_ts = get_last_activity_timestamp(name)
+    last_activity_timestamps[name] = activity_ts
+
+    -- For activity sorting, fall back to "last updated" when no activity is recorded.
+    activity_sort_keys[name] = activity_ts or date_to_timestamp(plugins[name].remote_date) or 0
+  end
+
+  -- Helper to add a highlight entry for a given line index
+  local function add_hl(line_idx, col_start, col_end, hl_group)
+    table.insert(highlights, { line = line_idx, col_start = col_start, col_end = col_end, hl_group = hl_group })
   end
 
   -- Header
-  local title = "  " .. plugin_count .. " Maintained Plugins"
+  local title_builder = new_line_builder()
+  title_builder.append("  " .. plugin_count .. " Maintained Plugins", "Title")
   if total_outstanding > 0 then
-    title = title .. " (" .. total_outstanding .. " outstanding TODOs)"
+    title_builder.append(" (" .. total_outstanding .. " outstanding TODOs)", "WarningMsg")
   end
   if is_fetching then
-    title = title .. "  (fetching remote...)"
+    local spinner = current_fetch_spinner()
+    title_builder.append("  (" .. spinner .. ")", "Title")
   end
-  table.insert(lines, title)
+  table.insert(lines, title_builder.build())
+  local title_line_idx = #lines - 1
+  for _, hl in ipairs(title_builder.get_highlights()) do
+    add_hl(title_line_idx, hl.col_start, hl.col_end, hl.hl_group)
+  end
   table.insert(lines, "  " .. string.rep("─", 100))
   table.insert(lines, "")
 
@@ -793,29 +974,40 @@ local function render_list_view()
   -- Arrow: ↓ for descending (Z-A, newest first), ↑ for ascending (A-Z, oldest first)
   local sort_arrow = ui_state.sort_ascending and "↑" or "↓"
 
-  local function col_header(name, col_width, sort_key)
+  local hdr = new_line_builder()
+  hdr.append("  ")
+  local hdr_cols = {
+    { "Plugin", COLUMNS.plugin, "name" },
+    { "Mode", COLUMNS.mode, nil },
+    { "Remote", COLUMNS.remote, nil },
+    { "Lazy", COLUMNS.lazy, nil },
+    { "Dev", COLUMNS.dev, nil },
+    { "TODOs", COLUMNS.todos, "todos" },
+    { "Last Updated", COLUMNS.updated, "updated" },
+    { "Last Activity", nil, "activity" },
+  }
+  for idx, col_def in ipairs(hdr_cols) do
+    if idx > 1 then
+      hdr.append(" ")
+    end
+    local name, width, sort_key = col_def[1], col_def[2], col_def[3]
     local text = name
-    if ui_state.sort_by == sort_key then
+    local is_sorted = (sort_key and ui_state.sort_by == sort_key)
+    if is_sorted then
       text = name .. " " .. sort_arrow
     end
-    return pad_to_width(text, col_width)
+    if width then
+      text = pad_to_width(text, width)
+    end
+    hdr.append(text, is_sorted and "FloatTitle" or nil)
   end
-
-  local header = "  "
-    .. col_header("Plugin", COLUMNS.plugin, "name")
-    .. " "
-    .. pad_to_width("Mode", COLUMNS.mode)
-    .. " "
-    .. pad_to_width("Remote", COLUMNS.remote)
-    .. " "
-    .. pad_to_width("Lazy", COLUMNS.lazy)
-    .. " "
-    .. pad_to_width("Dev", COLUMNS.dev)
-    .. " "
-    .. col_header("TODOs", COLUMNS.todos, "todos")
-    .. " "
-    .. (ui_state.sort_by == "updated" and ("Last Updated " .. sort_arrow) or "Last Updated")
-  table.insert(lines, header)
+  table.insert(lines, hdr.build())
+  local hdr_line_idx = #lines - 1
+  -- Apply Label to whole line, then overlay sorted column
+  add_hl(hdr_line_idx, 0, -1, "Label")
+  for _, hl in ipairs(hdr.get_highlights()) do
+    add_hl(hdr_line_idx, hl.col_start, hl.col_end, hl.hl_group)
+  end
   table.insert(lines, "  " .. string.rep("─", 100))
 
   ui_state.plugin_lines = {}
@@ -844,10 +1036,22 @@ local function render_list_view()
         return days_a < days_b
       end
     end)
+  elseif ui_state.sort_by == "activity" then
+    table.sort(sorted_names, function(a, b)
+      local ts_a = activity_sort_keys[a] or 0
+      local ts_b = activity_sort_keys[b] or 0
+      if ui_state.sort_ascending then
+        -- Ascending = oldest first (smaller timestamp)
+        return ts_a < ts_b
+      else
+        -- Descending = newest first (larger timestamp)
+        return ts_a > ts_b
+      end
+    end)
   elseif ui_state.sort_by == "todos" then
     table.sort(sorted_names, function(a, b)
-      local todos_a = get_todo_counts(a) - select(2, get_todo_counts(a))
-      local todos_b = get_todo_counts(b) - select(2, get_todo_counts(b))
+      local todos_a = outstanding_todos[a] or 0
+      local todos_b = outstanding_todos[b] or 0
       if ui_state.sort_ascending then
         return todos_a < todos_b
       else
@@ -879,17 +1083,16 @@ local function render_list_view()
     )
 
     -- Remote: show tag if available, otherwise commit SHA (this is the source of truth)
-    local remote_ver = plugin.latest_version or plugin.remote_commit
-    if not plugin.remote_fetched then
-      remote_ver = "(fetching...)"
-    elseif not remote_ver then
-      remote_ver = "-"
+    local remote_ver
+    if is_fetching and not plugin.remote_fetched then
+      remote_ver = current_fetch_spinner()
+    else
+      remote_ver = plugin.latest_version or plugin.remote_commit or "-"
     end
     remote_ver = pad_to_width(remote_ver, COLUMNS.remote)
 
     -- Outstanding TODO count
-    local todo_total, todo_done = get_todo_counts(name)
-    local outstanding = todo_total - todo_done
+    local outstanding = outstanding_todos[name] or 0
     local todo_str = "-"
     if outstanding > 0 then
       todo_str = tostring(outstanding)
@@ -912,33 +1115,78 @@ local function render_list_view()
     if not plugin.remote_fetched then
       updated_str = "-"
     end
-    local line = "  "
-      .. display_name
-      .. " "
-      .. mode_padded
-      .. " "
-      .. remote_ver
-      .. " "
-      .. lazy_ver
-      .. " "
-      .. dev_ver
-      .. " "
-      .. todo_str
-      .. " "
-      .. updated_str
-    table.insert(lines, line)
+    updated_str = pad_to_width(updated_str, COLUMNS.updated)
 
-    -- Track highlights for version indicators and todo counts
-    local hl_info = {
-      line = line_num,
-      lazy_behind = plugin.lazy_behind,
-      dev_behind = plugin.dev_behind,
-      dev_ahead = plugin.dev_ahead,
-      has_outstanding_todos = outstanding > 0,
-      days_since_update = days_ago(plugin.remote_date),
-      updated_str = updated_str,
-    }
-    table.insert(highlights, hl_info)
+    -- Last activity
+    local last_activity_ts = last_activity_timestamps[name]
+    local activity_str = format_last_activity(last_activity_ts)
+
+    -- Determine highlight groups for each segment
+    local mode_hl = plugin.dev_mode and "FloatTitle" or nil
+
+    local lazy_hl = nil
+    if plugin.lazy_behind and plugin.lazy_behind > 0 then
+      lazy_hl = "WarningMsg"
+    end
+
+    local dev_hl = nil
+    if plugin.dev_behind and plugin.dev_behind > 0 then
+      dev_hl = "WarningMsg"
+    elseif plugin.dev_ahead and plugin.dev_ahead > 0 then
+      dev_hl = "DiagnosticHint"
+    end
+
+    local todo_hl = nil
+    if outstanding > 0 then
+      todo_hl = "FloatTitle"
+    elseif todo_str:match("^%-") then
+      todo_hl = "Comment"
+    end
+
+    -- Age-based highlight helper
+    local function age_hl(num_days, display_str_val)
+      if not num_days then return nil end
+      if display_str_val == "-" then return "Comment" end
+      local uses_years = display_str_val and display_str_val:match("years")
+      if uses_years then
+        return (num_days / 365.0 < 1) and "ErrorMsg" or "Statement"
+      end
+      if display_str_val and (display_str_val:match("Today") or display_str_val:match("Yesterday")) then
+        return "String"
+      end
+      return num_days <= 60 and "String" or "WarningMsg"
+    end
+
+    local updated_hl = age_hl(days_ago(plugin.remote_date), updated_str)
+    if not plugin.remote_fetched then updated_hl = "Comment" end
+    if updated_str:match("^%-") then updated_hl = "Comment" end
+
+    local activity_hl = age_hl(days_ago_from_timestamp(last_activity_ts), activity_str)
+    if activity_str == "-" then activity_hl = "Comment" end
+
+    local lb = new_line_builder()
+    lb.append("  ")
+    lb.append(display_name)
+    lb.append(" ")
+    lb.append(mode_padded, mode_hl)
+    lb.append(" ")
+    lb.append(remote_ver)
+    lb.append(" ")
+    lb.append(lazy_ver, lazy_hl)
+    lb.append(" ")
+    lb.append(dev_ver, dev_hl)
+    lb.append(" ")
+    lb.append(todo_str, todo_hl)
+    lb.append(" ")
+    lb.append(updated_str, updated_hl)
+    lb.append(" ")
+    lb.append(activity_str, activity_hl)
+
+    table.insert(lines, lb.build())
+    local row_line_idx = #lines - 1
+    for _, hl in ipairs(lb.get_highlights()) do
+      add_hl(row_line_idx, hl.col_start, hl.col_end, hl.hl_group)
+    end
   end
 
   if vim.tbl_count(plugins) == 0 then
@@ -953,20 +1201,31 @@ local function render_list_view()
 end
 
 ---Render the detail view
----@return string[]
+---@return string[] lines
+---@return table[] highlights {line, col_start, col_end, hl_group}
 local function render_detail_view()
   local lines = {}
+  local highlights = {}
   local plugin = Plugins.get(ui_state.selected_plugin)
+  local is_fetching = Plugins.is_fetching()
+
+  local function add_hl(line_idx, col_start, col_end, hl_group)
+    table.insert(highlights, { line = line_idx, col_start = col_start, col_end = col_end, hl_group = hl_group })
+  end
 
   if not plugin then
     table.insert(lines, "  Plugin not found")
-    return lines
+    return lines, highlights
   end
 
   -- Header
   table.insert(lines, "  " .. plugin.name)
+  add_hl(#lines - 1, 0, -1, "Title")
   table.insert(lines, "  " .. string.rep("─", 60))
-  table.insert(lines, "  " .. (plugin.url or ""))
+  if plugin.url then
+    table.insert(lines, "  " .. plugin.url)
+    add_hl(#lines - 1, 2, -1, "DiagnosticHint")
+  end
   if plugin.description and plugin.description ~= "" then
     table.insert(lines, "  " .. plugin.description)
   end
@@ -974,126 +1233,215 @@ local function render_detail_view()
 
   -- Status section
   table.insert(lines, "  Status:")
+  add_hl(#lines - 1, 0, -1, "Label")
 
-  -- Helper to pad label to consistent width for alignment
-  local function status_line(label, value)
+  -- Helper to build a status line with tracked highlights on the value part
+  local function status_line_hl(label, value_parts)
+    -- value_parts: array of {text, hl_group_or_nil}
     local padded_label = label .. string.rep(" ", 18 - #label)
-    return "    " .. padded_label .. " " .. value
+    local lb = new_line_builder()
+    lb.append("    " .. padded_label .. " ")
+    for _, part in ipairs(value_parts) do
+      lb.append(part[1], part[2])
+    end
+    table.insert(lines, lb.build())
+    local line_idx = #lines - 1
+    for _, hl in ipairs(lb.get_highlights()) do
+      add_hl(line_idx, hl.col_start, hl.col_end, hl.hl_group)
+    end
   end
 
   -- Active status
   local is_active = is_plugin_active(plugin.name)
   local active_str = is_active and "yes" or "no"
+  local active_hl = is_active and "String" or "DiagnosticError"
   local using_str = plugin.dev_mode and "Dev" or "Lazy"
-  table.insert(lines, status_line("Active:", active_str .. " (Using " .. using_str .. " Installation)"))
+  status_line_hl("Active:", {
+    { active_str, active_hl },
+    { " (Using " .. using_str .. " Installation)" },
+  })
 
-  -- Remote (source of truth) with days ago - second row
-  local remote_sha = plugin.latest_version or plugin.remote_commit or "(fetching...)"
-  local days = days_ago(plugin.last_updated)
+  -- Remote
+  local remote_sha
+  local is_remote_placeholder = false
+  if is_fetching and not plugin.remote_fetched then
+    remote_sha = current_fetch_spinner()
+    is_remote_placeholder = true
+  else
+    remote_sha = plugin.latest_version or plugin.remote_commit or "-"
+  end
+  local d = days_ago(plugin.last_updated)
   local days_str = ""
-  if days then
-    if days == 0 then
+  if (not is_remote_placeholder) and d then
+    if d == 0 then
       days_str = " (last updated today)"
-    elseif days == 1 then
+    elseif d == 1 then
       days_str = " (last updated 1 day ago)"
     else
-      days_str = " (last updated " .. days .. " days ago)"
+      days_str = " (last updated " .. d .. " days ago)"
     end
   end
-  table.insert(lines, status_line("Remote:", remote_sha .. days_str))
+  status_line_hl("Remote:", { { remote_sha .. days_str } })
 
   -- Lazy installation info
   local lazy_exists_str = plugin.lazy_installed and "yes" or "no"
+  local lazy_exists_hl = plugin.lazy_installed and "String" or "DiagnosticError"
   local lazy_version_str = plugin.lazy_version or "n/a"
   local lazy_status = ""
+  local lazy_status_hl = nil
   if plugin.lazy_installed then
     if plugin.lazy_behind and plugin.lazy_behind > 0 then
       lazy_status = " (↓" .. plugin.lazy_behind .. " behind remote)"
+      lazy_status_hl = "WarningMsg"
     elseif plugin.remote_fetched then
       lazy_status = " (synced)"
+      lazy_status_hl = "String"
     end
   end
-  table.insert(lines, status_line("Lazy Installation:", lazy_exists_str .. " - " .. lazy_version_str .. lazy_status))
+  local lazy_parts = {
+    { lazy_exists_str, lazy_exists_hl },
+    { " - " .. lazy_version_str },
+  }
+  if lazy_status ~= "" then
+    table.insert(lazy_parts, { lazy_status, lazy_status_hl })
+  end
+  status_line_hl("Lazy Installation:", lazy_parts)
 
   -- Dev installation info
   local dev_exists_str = plugin.dev_exists and "yes" or "no"
+  local dev_exists_hl = plugin.dev_exists and "String" or "DiagnosticError"
   local dev_version_str = plugin.dev_version or "n/a"
   local dev_status = ""
+  local dev_status_hl = nil
   if plugin.dev_exists then
     if plugin.dev_ahead and plugin.dev_ahead > 0 then
       dev_status = " (↑" .. plugin.dev_ahead .. " ahead of remote)"
+      dev_status_hl = "DiagnosticHint"
     elseif plugin.dev_behind and plugin.dev_behind > 0 then
       dev_status = " (↓" .. plugin.dev_behind .. " behind remote)"
+      dev_status_hl = "WarningMsg"
     elseif plugin.remote_fetched then
       dev_status = " (synced)"
+      dev_status_hl = "String"
     end
   end
-  table.insert(lines, status_line("Dev Installation:", dev_exists_str .. " - " .. dev_version_str .. dev_status))
+  local dev_parts = {
+    { dev_exists_str, dev_exists_hl },
+    { " - " .. dev_version_str },
+  }
+  if dev_status ~= "" then
+    table.insert(dev_parts, { dev_status, dev_status_hl })
+  end
+  status_line_hl("Dev Installation:", dev_parts)
 
   -- Dev branch and dirty status
   if plugin.dev_branch then
-    table.insert(lines, status_line("Dev Branch:", plugin.dev_branch))
+    status_line_hl("Dev Branch:", { { plugin.dev_branch } })
   end
   if plugin.dev_dirty and plugin.dev_dirty > 0 then
-    table.insert(lines, status_line("Uncommitted:", plugin.dev_dirty .. " files"))
+    status_line_hl("Uncommitted:", { { plugin.dev_dirty .. " files" } })
   end
   table.insert(lines, "")
 
   -- Docs section
   table.insert(lines, "  Docs:")
-  local readme_str = plugin.has_readme and "yes" or "no"
-  local readme_hint = plugin.has_readme and " (R to view)" or ""
-  table.insert(lines, status_line("Has README?:", readme_str .. readme_hint))
+  add_hl(#lines - 1, 0, -1, "Label")
 
-  local changelog_str = plugin.has_changelog and "yes" or "no"
-  local changelog_hint = plugin.has_changelog and " (C to view)" or ""
-  table.insert(lines, status_line("Has CHANGELOG?:", changelog_str .. changelog_hint))
-
-  local license_str = plugin.has_license and "yes" or "no"
-  local license_hint = plugin.has_license and " (L to view)" or ""
-  table.insert(lines, status_line("Has LICENSE?:", license_str .. license_hint))
+  local function doc_line(label, has_doc, hint)
+    local val = has_doc and "yes" or "no"
+    local val_hl = has_doc and "String" or "DiagnosticError"
+    local parts = { { val, val_hl } }
+    if hint and hint ~= "" then
+      table.insert(parts, { hint, "Comment" })
+    end
+    status_line_hl(label, parts)
+  end
+  doc_line("Has README?:", plugin.has_readme, plugin.has_readme and " (R to view)" or "")
+  doc_line("Has CHANGELOG?:", plugin.has_changelog, plugin.has_changelog and " (C to view)" or "")
+  doc_line("Has LICENSE?:", plugin.has_license, plugin.has_license and " (L to view)" or "")
   table.insert(lines, "")
 
-  -- Last activity
-  local activity = State.get_activity(plugin.name)
-  table.insert(lines, "  Last Activity:")
-  if activity then
-    table.insert(lines, "    " .. activity.description)
-    table.insert(lines, "    Branch: " .. activity.branch)
-    table.insert(lines, "    When:   " .. os.date("%Y-%m-%d %H:%M", activity.timestamp))
+  -- Activity Log
+  table.insert(lines, "  Activity Log:")
+  add_hl(#lines - 1, 0, -1, "Label")
+  local activities = State.get_activities(plugin.name)
+  if #activities > 0 then
+    local activity_col_width = 60
+    local start_idx = math.max(1, #activities - 9)
+    for i = #activities, start_idx, -1 do
+      local a = activities[i]
+      local desc = "    " .. a.description
+      local time_str = format_relative_time(a.timestamp)
+      local padding = activity_col_width - display_width(desc)
+      if padding < 2 then
+        padding = 2
+      end
+      table.insert(lines, desc .. string.rep(" ", padding) .. time_str)
+    end
   else
-    table.insert(lines, "    (no recorded activity)")
+    table.insert(lines, "    no recorded activity")
   end
   table.insert(lines, "")
 
   -- Todos
-  local todos = State.get_todos(plugin.name)
   table.insert(lines, "  Todos:")
+  add_hl(#lines - 1, 0, -1, "Label")
+  local todos = State.get_todos(plugin.name)
+  ui_state.todo_lines = {}
   if #todos > 0 then
     for _, todo in ipairs(todos) do
       local checkbox = todo.done and "[x]" or "[ ]"
-      table.insert(lines, "    " .. checkbox .. " " .. todo.text)
+      local lb = new_line_builder()
+      lb.append("    ")
+      lb.append(checkbox, todo.done and "String" or nil)
+      lb.append(" ")
+      lb.append(todo.text, todo.done and "MaintainerStrikethrough" or nil)
+      table.insert(lines, lb.build())
+      local line_num = #lines
+      local line_idx = line_num - 1
+      for _, hl in ipairs(lb.get_highlights()) do
+        add_hl(line_idx, hl.col_start, hl.col_end, hl.hl_group)
+      end
+      ui_state.todo_lines[line_num] = todo.id
+
+      -- Store todo info for virtual text rendering
+      if not ui_state.todo_virt_text then
+        ui_state.todo_virt_text = {}
+      end
+      ui_state.todo_virt_text[line_num] = {
+        done = todo.done,
+        created_at = todo.created_at,
+        completed_at = todo.completed_at,
+      }
     end
   else
-    table.insert(lines, "    (no todos)")
+    table.insert(lines, "    no todos")
   end
   table.insert(lines, "")
 
-  return lines
+  return lines, highlights
 end
 
 ---Render the current view
 function M.render()
   if not M.is_open() then
+    stop_fetch_spinner()
     return
   end
 
-  local lines, extra_highlights
-  if ui_state.view == "list" then
-    lines, extra_highlights = render_list_view()
+  ui_state.todo_virt_text = {}
+  local is_fetching = Plugins.is_fetching()
+  if is_fetching then
+    start_fetch_spinner()
   else
-    lines = render_detail_view()
-    extra_highlights = {}
+    stop_fetch_spinner()
+  end
+
+  local lines, tracked_highlights
+  if ui_state.view == "list" then
+    lines, tracked_highlights = render_list_view()
+  else
+    lines, tracked_highlights = render_detail_view()
   end
 
   vim.bo[ui_state.buf].modifiable = true
@@ -1106,223 +1454,41 @@ function M.render()
   -- Apply highlights
   vim.api.nvim_buf_clear_namespace(ui_state.buf, ns_id, 0, -1)
 
-  for i, line in ipairs(lines) do
-    -- Highlight headers
-    if line:match("^  %d+ Maintained Plugins") or line:match("^  [%w_%-%.]+%.nvim$") then
-      vim.api.nvim_buf_add_highlight(ui_state.buf, ns_id, "Title", i - 1, 0, -1)
-      -- Also highlight "(X outstanding TODOs)" part with WarningMsg
-      local todo_start, todo_end = line:find("%(%d+ outstanding TODOs%)")
-      if todo_start then
-        vim.api.nvim_buf_add_highlight(ui_state.buf, ns_id, "WarningMsg", i - 1, todo_start - 1, todo_end)
-      end
-    -- Highlight column headers (use flexible pattern to account for sort arrows)
-    elseif line:match("^  Plugin.*Mode.*Remote.*Lazy.*Dev.*TODOs.*Last Updated") then
-      vim.api.nvim_buf_add_highlight(ui_state.buf, ns_id, "Label", i - 1, 0, -1)
-      -- Highlight the sorted column header with FloatTitle
-      -- Try both arrow directions since Lua patterns don't support UTF-8 character classes
-      local sort_start, sort_end
-      if ui_state.sort_by == "name" then
-        sort_start, sort_end = line:find("Plugin%s*↑")
-        if not sort_start then
-          sort_start, sort_end = line:find("Plugin%s*↓")
-        end
-      elseif ui_state.sort_by == "updated" then
-        sort_start, sort_end = line:find("Last Updated%s*↑")
-        if not sort_start then
-          sort_start, sort_end = line:find("Last Updated%s*↓")
-        end
-      elseif ui_state.sort_by == "todos" then
-        sort_start, sort_end = line:find("TODOs%s*↑")
-        if not sort_start then
-          sort_start, sort_end = line:find("TODOs%s*↓")
-        end
-      end
-      if sort_start then
-        vim.api.nvim_buf_add_highlight(ui_state.buf, ns_id, "FloatTitle", i - 1, sort_start - 1, sort_end)
-      end
-    -- Highlight section headers in detail view
-    elseif
-      line:match("^  %w+:$")
-      or line:match("^  Directories:")
-      or line:match("^  Versions:")
-      or line:match("^  Status:")
-      or line:match("^  Todos:")
-      or line:match("^  Last Activity:")
-    then
-      vim.api.nvim_buf_add_highlight(ui_state.buf, ns_id, "Label", i - 1, 0, -1)
-    -- Highlight [DEV] tags
-    elseif line:match("%[DEV%]") then
-      local start_col = line:find("%[DEV%]")
-      if start_col then
-        vim.api.nvim_buf_add_highlight(ui_state.buf, ns_id, "FloatTitle", i - 1, start_col - 1, start_col + 4)
-      end
-    end
+  -- Apply tracked highlights directly (no pattern matching needed)
+  for _, hl in ipairs(tracked_highlights or {}) do
+    vim.api.nvim_buf_add_highlight(ui_state.buf, ns_id, hl.hl_group, hl.line, hl.col_start, hl.col_end)
   end
 
-  -- Apply highlights for version indicators in list view
-  -- We highlight the entire version+indicator chunk (e.g., "v1.1.0(↓2)")
-  for _, hl in ipairs(extra_highlights or {}) do
-    local line = lines[hl.line]
-    if line then
-      -- Find and highlight version+down arrow chunks (behind) in yellow/warning
-      -- Pattern: version string (with dots/hyphens) followed by (↓number)
-      local pos = 1
-      while pos <= #line do
-        -- Look for pattern like "v1.1.0(↓2)" or "abc1234(↓3)"
-        local ver_start, ver_end = line:find("[%w%.%-]+%(↓%d+%)", pos)
-        if ver_start then
-          vim.api.nvim_buf_add_highlight(ui_state.buf, ns_id, "WarningMsg", hl.line - 1, ver_start - 1, ver_end)
-          pos = ver_end + 1
-        else
-          break
-        end
+  -- Apply todo virtual text (already position-tracked)
+  for line_num, info in pairs(ui_state.todo_virt_text or {}) do
+    if info.done then
+      local completed_days = math.floor((os.time() - (info.completed_at or 0)) / (24 * 60 * 60))
+      local virt_text
+      if completed_days == 0 then
+        virt_text = "Completed today"
+      elseif completed_days == 1 then
+        virt_text = "Completed 1 day ago"
+      else
+        virt_text = "Completed " .. completed_days .. " days ago"
       end
-
-      -- Find and highlight version+up arrow chunks (ahead) in hint color
-      pos = 1
-      while pos <= #line do
-        local ver_start, ver_end = line:find("[%w%.%-]+%(↑%d+%)", pos)
-        if ver_start then
-          vim.api.nvim_buf_add_highlight(ui_state.buf, ns_id, "DiagnosticHint", hl.line - 1, ver_start - 1, ver_end)
-          pos = ver_end + 1
-        else
-          break
-        end
+      vim.api.nvim_buf_set_extmark(ui_state.buf, ns_id, line_num - 1, 0, {
+        virt_text = { { "  " .. virt_text, "Comment" } },
+        virt_text_pos = "eol",
+      })
+    else
+      local added_days = math.floor((os.time() - (info.created_at or 0)) / (24 * 60 * 60))
+      local virt_text
+      if added_days == 0 then
+        virt_text = "Added today"
+      elseif added_days == 1 then
+        virt_text = "Added 1 day ago"
+      else
+        virt_text = "Added " .. added_days .. " days ago"
       end
-
-      -- Highlight outstanding TODO count with FloatTitle
-      if hl.has_outstanding_todos then
-        -- Find the TODO count (digit(s) followed by spaces before Updated column)
-        -- Pattern: look for a standalone number that's not part of a version
-        local todo_start, todo_end = line:find("%s(%d+)%s+%w")
-        if todo_start then
-          -- Highlight just the number, not the surrounding spaces
-          vim.api.nvim_buf_add_highlight(ui_state.buf, ns_id, "FloatTitle", hl.line - 1, todo_start, todo_end - 2)
-        end
-      end
-
-      -- Highlight standalone "-" characters (empty values) with Comment
-      pos = 1
-      while pos <= #line do
-        -- Match "-" that has space before it and space or end-of-line after
-        local dash_start, _ = line:find("%s%-[%s]?", pos)
-        if dash_start then
-          -- Check if it's a standalone dash (next char is space or end of line)
-          local next_char = line:sub(dash_start + 2, dash_start + 2)
-          if next_char == "" or next_char == " " then
-            -- Highlight just the dash, not the spaces
-            vim.api.nvim_buf_add_highlight(ui_state.buf, ns_id, "Comment", hl.line - 1, dash_start, dash_start + 1)
-          end
-          pos = dash_start + 2
-        else
-          break
-        end
-      end
-
-      -- Highlight Updated column based on age
-      if hl.days_since_update then
-        local days = hl.days_since_update
-        local hl_group
-        local pattern
-        local uses_years = hl.updated_str and hl.updated_str:match("years")
-
-        if uses_years then
-          -- Using years format (>= 200 days)
-          local years = days / 365.0
-          if years < 1 then
-            hl_group = "ErrorMsg" -- Red for < 1 year
-          else
-            hl_group = "Statement" -- Statement for >= 1 year
-          end
-          -- Match the full string including "ago"
-          pattern = "[%d%.]+%s*years%s*ago"
-        else
-          -- Using days format
-          if days <= 60 then
-            hl_group = "String" -- Green for recent
-          else
-            hl_group = "WarningMsg" -- Yellow for > 60 days
-          end
-          -- Match "X days ago" or "Today" or "Yesterday"
-          if hl.updated_str and hl.updated_str:match("Today") then
-            pattern = "Today"
-            hl_group = "String"
-          elseif hl.updated_str and hl.updated_str:match("Yesterday") then
-            pattern = "Yesterday"
-            hl_group = "String"
-          else
-            pattern = "%d+%s*days%s*ago"
-          end
-        end
-
-        if pattern then
-          local upd_start, upd_end = line:find(pattern)
-          if upd_start then
-            vim.api.nvim_buf_add_highlight(ui_state.buf, ns_id, hl_group, hl.line - 1, upd_start - 1, upd_end)
-          end
-        end
-      end
-    end
-  end
-
-  -- Apply highlights for detail view
-  if ui_state.view == "detail" then
-    for i, line in ipairs(lines) do
-      -- Highlight URL line with DiagnosticHint (line that starts with http or git@)
-      if line:match("^  https?://") or line:match("^  git@") then
-        vim.api.nvim_buf_add_highlight(ui_state.buf, ns_id, "DiagnosticHint", i - 1, 2, -1)
-      end
-
-      -- Highlight all "yes" in green (String) and all "no" in red
-      local search_start = 1
-      while true do
-        local yes_start, yes_end = line:find("yes", search_start)
-        if yes_start then
-          vim.api.nvim_buf_add_highlight(ui_state.buf, ns_id, "String", i - 1, yes_start - 1, yes_end)
-          search_start = yes_end + 1
-        else
-          break
-        end
-      end
-      search_start = 1
-      while true do
-        local no_start, no_end = line:find("no", search_start)
-        if no_start then
-          -- Make sure it's a standalone "no" (not part of another word like "now" or "node")
-          local before = no_start > 1 and line:sub(no_start - 1, no_start - 1) or " "
-          local after = no_end < #line and line:sub(no_end + 1, no_end + 1) or " "
-          if not before:match("%w") and not after:match("%w") then
-            vim.api.nvim_buf_add_highlight(ui_state.buf, ns_id, "DiagnosticError", i - 1, no_start - 1, no_end)
-          end
-          search_start = no_end + 1
-        else
-          break
-        end
-      end
-
-      -- Highlight keymap hints in Docs section with Comment
-      local hint_start, hint_end = line:find("%([RLC] to view%)")
-      if hint_start then
-        vim.api.nvim_buf_add_highlight(ui_state.buf, ns_id, "Comment", i - 1, hint_start - 1, hint_end)
-      end
-
-      -- Find and highlight version + behind indicator (yellow/warning)
-      local behind_start, behind_end = line:find("[%w%.%-]+%s*%(↓%d+ behind remote%)")
-      if behind_start then
-        vim.api.nvim_buf_add_highlight(ui_state.buf, ns_id, "WarningMsg", i - 1, behind_start - 1, behind_end)
-      end
-
-      -- Find and highlight version + ahead indicator (blue/hint)
-      local ahead_start, ahead_end = line:find("[%w%.%-]+%s*%(↑%d+ ahead of remote%)")
-      if ahead_start then
-        vim.api.nvim_buf_add_highlight(ui_state.buf, ns_id, "DiagnosticHint", i - 1, ahead_start - 1, ahead_end)
-      end
-
-      -- Find and highlight version + synced indicator (green/String)
-      local synced_start, synced_end = line:find("[%w%.%-]+%s*%(synced%)")
-      if synced_start then
-        vim.api.nvim_buf_add_highlight(ui_state.buf, ns_id, "String", i - 1, synced_start - 1, synced_end)
-      end
+      vim.api.nvim_buf_set_extmark(ui_state.buf, ns_id, line_num - 1, 0, {
+        virt_text = { { "  " .. virt_text, "Comment" } },
+        virt_text_pos = "eol",
+      })
     end
   end
 end
@@ -1337,16 +1503,34 @@ function M.open()
   -- Save the current window before opening TUI
   ui_state.previous_win = vim.api.nvim_get_current_win()
 
-  -- Refresh plugins data
-  Plugins.refresh()
-
   ui_state.buf, ui_state.win, ui_state.header_buf, ui_state.header_win = create_window()
   ui_state.view = "list"
   ui_state.selected_plugin = nil
 
   setup_keymaps(ui_state.buf)
-  M.render()
-  M.render_header()
+
+  -- Start plugin refresh immediately so loading indicators appear right away.
+  -- If sync is enabled, reconcile backend state after pull completes.
+  if Backend.is_sync_enabled() then
+    Plugins.refresh()
+    Backend.pull(function()
+      local function refresh_after_pull()
+        if not M.is_open() then
+          return
+        end
+        if Plugins.is_fetching() then
+          vim.defer_fn(refresh_after_pull, 100)
+          return
+        end
+        -- Pull affects backend state (todos/activities), not remote git metadata.
+        -- Re-render with a local refresh and avoid a second remote fetch.
+        Plugins.refresh({ fetch_remote = false })
+      end
+      refresh_after_pull()
+    end)
+  else
+    Plugins.refresh()
+  end
 
   -- Position cursor on first plugin
   local first_plugin_line = nil
@@ -1398,6 +1582,19 @@ function M.open()
       vim.api.nvim_win_set_cursor(ui_state.win, { closest_line, 0 })
     end,
   })
+
+  -- If the main window is closed externally, clean up the rest of the UI state.
+  vim.api.nvim_create_autocmd("WinClosed", {
+    pattern = tostring(ui_state.win),
+    once = true,
+    callback = function()
+      vim.schedule(function()
+        if ui_state.win or ui_state.header_win or ui_state.doc_viewer_win then
+          M.close()
+        end
+      end)
+    end,
+  })
 end
 
 ---Render the header button row based on current view
@@ -1440,6 +1637,8 @@ end
 
 ---Close the maintainer UI
 function M.close()
+  stop_fetch_spinner()
+
   -- Clean up doc header window if open
   if ui_state.doc_header_win and vim.api.nvim_win_is_valid(ui_state.doc_header_win) then
     vim.api.nvim_win_close(ui_state.doc_header_win, true)
