@@ -9,7 +9,8 @@ local State = require("maintainer.state")
 ---@field url string GitHub URL
 ---@field lazy_dir string|nil Directory where lazy.nvim installed it
 ---@field dev_dir string|nil Local dev directory
----@field dev_mode boolean Whether currently using dev copy
+---@field dev_mode boolean Whether current live session is using dev_dir for this plugin
+---@field requested_dev_mode boolean Whether dev mode is requested in persisted state
 ---@field lazy_installed boolean Whether lazy has it installed
 ---@field dev_exists boolean Whether dev copy exists
 ---@field lazy_version string|nil Version/commit in lazy installation
@@ -470,7 +471,7 @@ local function is_maintained_by_user(url)
 end
 
 ---Create a MaintainerPlugin struct
----@param opts { name: string, url: string, lazy_dir: string|nil, dev_dir: string|nil, dev_mode: boolean, lazy_info: table|nil, dev_info: table|nil, has_updates: boolean }
+---@param opts { name: string, url: string, lazy_dir: string|nil, dev_dir: string|nil, dev_mode: boolean, requested_dev_mode?: boolean, lazy_info: table|nil, dev_info: table|nil, has_updates: boolean }
 ---@return MaintainerPlugin
 local function create_plugin(opts)
   local lazy_dir = opts.lazy_dir
@@ -484,6 +485,7 @@ local function create_plugin(opts)
     lazy_dir = lazy_dir,
     dev_dir = dev_dir,
     dev_mode = opts.dev_mode,
+    requested_dev_mode = opts.requested_dev_mode == true,
     lazy_installed = lazy_dir ~= nil and vim.fn.isdirectory(lazy_dir) == 1,
     dev_exists = dev_dir ~= nil,
     lazy_version = lazy_info and (lazy_info.tag or lazy_info.commit) or nil,
@@ -531,7 +533,7 @@ local function scan_lazy_plugins()
     -- Also check additional_plugins list
     if not is_maintained then
       for _, additional in ipairs(config.additional_plugins) do
-        if name == additional or name:match(additional) then
+        if name == additional then
           is_maintained = true
           break
         end
@@ -542,6 +544,11 @@ local function scan_lazy_plugins()
       local lazy_dir = plugin.dir
       local dev_dir = config.dev_dir .. "/" .. name
       local dev_exists = vim.fn.isdirectory(dev_dir) == 1
+      local requested_dev_mode = State.is_dev_mode(name)
+      local active_dev_mode = false
+      if dev_exists and lazy_dir then
+        active_dev_mode = vim.fs.normalize(lazy_dir) == vim.fs.normalize(dev_dir)
+      end
 
       local lazy_info = get_git_info(lazy_dir)
       local dev_info = dev_exists and get_git_info(dev_dir) or nil
@@ -551,56 +558,12 @@ local function scan_lazy_plugins()
         url = url,
         lazy_dir = lazy_dir,
         dev_dir = dev_exists and dev_dir or nil,
-        dev_mode = State.is_dev_mode(name),
+        dev_mode = active_dev_mode,
+        requested_dev_mode = requested_dev_mode,
         lazy_info = lazy_info,
         dev_info = dev_info,
         has_updates = plugin._ and plugin._.updates ~= nil,
       })
-    end
-  end
-
-  return plugins
-end
-
----Scan dev directory for plugins not in lazy
----@return table<string, MaintainerPlugin>
-local function scan_dev_only_plugins()
-  local plugins = {}
-  local config = Config.get()
-  if not config then
-    return plugins
-  end
-
-  -- List directories in dev_dir that match *.nvim pattern
-  local dev_dir = config.dev_dir
-  if vim.fn.isdirectory(dev_dir) ~= 1 then
-    return plugins
-  end
-
-  local entries = vim.fn.readdir(dev_dir)
-  for _, entry in ipairs(entries) do
-    if entry:match("%.nvim$") then
-      local full_path = dev_dir .. "/" .. entry
-      if vim.fn.isdirectory(full_path) == 1 then
-        -- Check if already tracked via lazy
-        if not maintained_plugins[entry] then
-          local dev_info = get_git_info(full_path)
-
-          -- Try to get remote URL to verify ownership
-          local url = Git.get_remote_url(full_path) or ""
-
-          if is_maintained_by_user(url) then
-            plugins[entry] = create_plugin({
-              name = entry,
-              url = url,
-              dev_dir = full_path,
-              dev_mode = true,
-              dev_info = dev_info,
-              has_updates = false,
-            })
-          end
-        end
-      end
     end
   end
 
@@ -614,14 +577,6 @@ function M.refresh(opts)
   local previous_plugins = maintained_plugins
 
   maintained_plugins = scan_lazy_plugins()
-
-  -- Merge in dev-only plugins
-  local dev_only = scan_dev_only_plugins()
-  for name, plugin in pairs(dev_only) do
-    if not maintained_plugins[name] then
-      maintained_plugins[name] = plugin
-    end
-  end
 
   -- When doing a local-only refresh, keep previously fetched remote metadata
   -- so version/status columns don't regress to placeholders.
