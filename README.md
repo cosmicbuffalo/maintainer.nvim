@@ -131,8 +131,10 @@ If you want to use the **dev mode toggle** feature (switching between lazy-insta
 | Key | Action |
 |-----|--------|
 | `<BS>` | Go back to list view |
-| `D` | Toggle dev mode |
+| `D` | Toggle dev mode for this plugin |
 | `a` | Add a new todo item |
+| `x` | Check off (or un-check) the todo under the cursor |
+| `d` | Delete the todo under the cursor (asks first) |
 | `c` | Clone to dev directory |
 | `o` | Open dev directory (clones first if needed) |
 | `O` | Open lazy directory (notifies if not installed) |

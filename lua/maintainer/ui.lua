@@ -10,7 +10,8 @@ local Plugins = require("maintainer.plugins")
 ---@field view "list"|"detail" Current view
 ---@field selected_plugin string|nil Currently selected plugin
 ---@field cursor_line number Current cursor line
----@field plugin_lines table<number, string> Line number to plugin name mapping
+---@field plugin_lines table<number, string> Line number to plugin name mapping (list view)
+---@field todo_lines table<number, string> Line number to todo id mapping (detail view)
 
 ---@type MaintainerUIState
 local ui_state = {
@@ -20,6 +21,7 @@ local ui_state = {
   selected_plugin = nil,
   cursor_line = 1,
   plugin_lines = {},
+  todo_lines = {},
   previous_win = nil, -- Window we were in before opening TUI
   doc_viewer_buf = nil, -- Buffer for doc viewer
   doc_viewer_win = nil, -- Window for doc viewer (separate floating window)
@@ -110,6 +112,12 @@ local ns_id = vim.api.nvim_create_namespace("maintainer")
 
 ---Check if UI is open
 ---@return boolean
+---Internal UI state, exposed for tests
+---@return MaintainerUIState
+function M._state()
+  return ui_state
+end
+
 function M.is_open()
   return ui_state.win ~= nil and vim.api.nvim_win_is_valid(ui_state.win)
 end
@@ -173,6 +181,23 @@ local function setup_keymaps(buf)
     end
   end
 
+  -- Get plugin name from current view. plugin_lines only describes the list view, so the detail view
+  -- must use the selected plugin rather than whatever plugin was on the cursor's line in the list.
+  local function get_current_plugin_name()
+    if ui_state.view == "detail" then
+      return ui_state.selected_plugin
+    else
+      return ui_state.plugin_lines[vim.fn.line(".")]
+    end
+  end
+
+  -- Get the todo id under the cursor in the detail view
+  local function get_current_todo_id()
+    if ui_state.view == "detail" and ui_state.selected_plugin then
+      return ui_state.todo_lines[vim.fn.line(".")]
+    end
+  end
+
   map(keymaps.close, function()
     M.close()
   end, "Close maintainer")
@@ -182,7 +207,7 @@ local function setup_keymaps(buf)
   end, "Refresh plugins")
 
   map(keymaps.toggle_dev, function()
-    local plugin_name = ui_state.plugin_lines[vim.fn.line(".")]
+    local plugin_name = get_current_plugin_name()
     if plugin_name then
       require("maintainer").toggle_dev_mode(plugin_name)
       M.render()
@@ -190,6 +215,9 @@ local function setup_keymaps(buf)
   end, "Toggle dev mode")
 
   map(keymaps.enter, function()
+    if ui_state.view ~= "list" then
+      return
+    end
     local plugin_name = ui_state.plugin_lines[vim.fn.line(".")]
     if plugin_name then
       ui_state.selected_plugin = plugin_name
@@ -218,6 +246,32 @@ local function setup_keymaps(buf)
     end
   end, "Add todo")
 
+  map("x", function()
+    local todo_id = get_current_todo_id()
+    if todo_id then
+      State.toggle_todo(ui_state.selected_plugin, todo_id)
+      M.render()
+    end
+  end, "Toggle todo done")
+
+  map("d", function()
+    local todo_id = get_current_todo_id()
+    if not todo_id then
+      return
+    end
+    local plugin_name = ui_state.selected_plugin
+    local text = ""
+    for _, todo in ipairs(State.get_todos(plugin_name)) do
+      if todo.id == todo_id then
+        text = todo.text
+      end
+    end
+    if vim.fn.confirm("Delete todo: " .. text .. "?", "&Yes\n&No", 2) == 1 then
+      State.remove_todo(plugin_name, todo_id)
+      M.render()
+    end
+  end, "Delete todo")
+
   -- Clone to dev directory
   map("c", function()
     if ui_state.view == "detail" and ui_state.selected_plugin then
@@ -242,15 +296,6 @@ local function setup_keymaps(buf)
       vim.api.nvim_set_current_win(ui_state.previous_win)
     end
     vim.cmd("edit " .. vim.fn.fnameescape(dir))
-  end
-
-  -- Get plugin name from current view
-  local function get_current_plugin_name()
-    if ui_state.view == "detail" then
-      return ui_state.selected_plugin
-    else
-      return ui_state.plugin_lines[vim.fn.line(".")]
-    end
   end
 
   -- Open DEV directory (clone first if needed)
@@ -957,6 +1002,7 @@ end
 local function render_detail_view()
   local lines = {}
   local plugin = Plugins.get(ui_state.selected_plugin)
+  ui_state.todo_lines = {}
 
   if not plugin then
     table.insert(lines, "  Plugin not found")
@@ -1073,6 +1119,7 @@ local function render_detail_view()
     for _, todo in ipairs(todos) do
       local checkbox = todo.done and "[x]" or "[ ]"
       table.insert(lines, "    " .. checkbox .. " " .. todo.text)
+      ui_state.todo_lines[#lines] = todo.id
     end
   else
     table.insert(lines, "    (no todos)")
@@ -1424,6 +1471,7 @@ function M.render_header(dimmed)
       { "Back", "BS" },
       { "Toggle Dev", "D" },
       { "Add TODO", "a" },
+      { "Done/Delete TODO", "x/d" },
       { "Open Dev", "o" },
       { "Open Lazy", "O" },
       { "Docs", "R/C/L" },
