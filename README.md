@@ -8,9 +8,8 @@ A TUI for neovim plugin maintainers to manage their plugins from within neovim.
 - **Version tracking**: See lazy, dev, and remote versions side-by-side with ahead/behind indicators
 - **Dev/Lazy toggle**: Switch between lazy.nvim installed version and local dev copy without changing your config
 - **Clone to dev**: Clone plugins that don't have a local dev copy directly from the TUI
-- **Persistent state**: Maintains state across sessions (dev mode toggles, todos, last activity)
+- **Persistent state**: Maintains state across sessions (dev mode toggles, todos)
 - **Todo tracking**: Per-plugin todo lists to track what needs to be done
-- **Activity tracking**: Remember what you were last working on for each plugin
 - **Doc viewer**: View README, CHANGELOG, and LICENSE files without leaving the TUI
 - **Health check**: Run `:checkhealth maintainer` to verify your setup
 
@@ -123,10 +122,8 @@ If you want to use the **dev mode toggle** feature (switching between lazy-insta
 | `s` | Cycle sort mode (name / updated / todos) |
 | `S` | Reverse sort direction |
 | `D` | Toggle dev mode for the selected plugin |
-| `c` | Clone to dev directory |
 | `o` | Open dev directory (clones first if needed) |
 | `O` | Open lazy directory (notifies if not installed) |
-| `a` | Add a new todo item |
 | `<CR>` | View plugin details |
 
 **Detail View:**
@@ -167,7 +164,7 @@ The list view shows three version columns:
 
 Each version column can show an indicator comparing to remote:
 
-- **`(↓N)`** - N commits behind remote (highlighted yellow)
+- **`(↓N)`** - N behind remote (highlighted yellow): releases behind the latest tag for tagged plugins, otherwise commits
 - **`(↑N)`** - N commits ahead of remote (highlighted blue) - only possible for dev
 - No indicator = synced with remote
 
