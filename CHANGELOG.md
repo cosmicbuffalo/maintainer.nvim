@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Todos**: in the detail view, `x` checks off (or un-checks) the todo under the cursor and `d` deletes it after asking
+
+### Fixed
+- `D` in the detail view toggled dev mode for whichever plugin was on the cursor's line in the list view, not the plugin being shown. It now always toggles the shown plugin
+- `<CR>` in the detail view could jump to a different plugin's details; it now does nothing there
+
 ## [0.1.0] - 2026-12-09
 
 First tagged release.
